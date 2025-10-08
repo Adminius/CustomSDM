@@ -1,0 +1,484 @@
+substitutions:
+  uart_top_rx: GPIO27 #RX pin on RS485 module, to inverter
+  uart_top_tx: GPIO26 #TX pin on RS485 module, to inverter
+  uart_bot_rx: GPIO16 #RX pin on RS485 module, to SDM
+  uart_bot_tx: GPIO17 #TX pin on RS485 module, to SDM
+  uart_ir_rx:  GPIO04 #IR read head
+  relay_pin:   GPIO25 #active high
+  led_pin:     GPIO02 #active low
+  #header_4p_1: GPIO14
+  #header_4p_2: GPIO13
+  dynamic_power_offset_negative: -12000
+  dynamic_power_offset_positive: 12000
+  relay_delay_timer: 5min
+
+esphome:
+  name: customsdm
+  friendly_name: CustomSDM
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+# Enable logging
+logger:
+  level: INFO
+  logs:
+    sdm_meter: WARN
+  #level: DEBUG
+  baud_rate: 0 #disable uart debug to free up editional hardware uart
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: !secret api_customsdm
+
+ota:
+  - platform: esphome
+    password: !secret ota_customsdm
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+uart:
+  - id: uart_sdm
+    tx_pin: ${uart_bot_tx}
+    rx_pin: ${uart_bot_rx}
+    baud_rate: 9600
+    stop_bits: 1
+    data_bits: 8
+    parity: NONE
+    debug:
+      direction: BOTH
+
+  - id: uart_inverter
+    tx_pin: ${uart_top_tx}
+    rx_pin: ${uart_top_rx}
+    baud_rate: 9600
+    stop_bits: 1
+    data_bits: 8
+    parity: NONE
+    debug:
+      direction: BOTH
+
+  - id: uart_ir 
+    rx_pin: ${uart_ir_rx}
+    baud_rate: 9600
+    stop_bits: 1
+    data_bits: 8
+    parity: NONE
+    debug:
+      direction: RX
+
+sml:
+  id: mysml
+  uart_id: uart_ir
+
+
+modbus:
+  - id: modbus_sdm
+    uart_id: uart_sdm
+    send_wait_time: 250ms
+    role: client
+
+  - id: modbus_inverter
+    uart_id: uart_inverter
+    send_wait_time: 125ms
+    disable_crc: false
+    role: server
+
+modbus_controller:
+  - id: sdm
+    modbus_id: modbus_sdm
+    address: 1
+    setup_priority: -10
+    update_interval: 250ms
+
+  - modbus_id: modbus_inverter
+    address: 1
+    server_registers:
+      - address: 12 
+        value_type: FP32
+        read_lambda: |-
+          return id(custom_power_l1).state;
+      - address: 14 
+        value_type: FP32
+        read_lambda: |-
+          return id(custom_power_l2).state;
+      - address: 16 
+        value_type: FP32
+        read_lambda: |-
+          return id(custom_power_l3).state;
+      - address: 72 
+        value_type: FP32
+        read_lambda: |-
+          return id(energy_import_total).state;
+      - address: 74 
+        value_type: FP32
+        read_lambda: |-
+          return id(energy_export_total).state;
+
+sensor:
+# virtual/customized power sensors for inverter
+  - platform: template
+    name: "Custom Power L1"
+    id: custom_power_l1
+    device_class: POWER
+    state_class: measurement
+    accuracy_decimals: 0
+    unit_of_measurement: "W"
+    icon: "mdi:flash"
+    filters:
+      - timeout:
+          timeout: 60s
+          value: !lambda return 0;
+  - platform: template
+    name: "Custom Power L2"
+    id: custom_power_l2
+    device_class: POWER
+    state_class: measurement
+    accuracy_decimals: 0
+    unit_of_measurement: "W"
+    icon: "mdi:flash"
+    filters:
+      - timeout:
+          timeout: 60s
+          value: !lambda return 0;
+  - platform: template
+    name: "Custom Power L3"
+    id: custom_power_l3
+    device_class: POWER
+    state_class: measurement
+    accuracy_decimals: 0
+    unit_of_measurement: "W"
+    icon: "mdi:flash"
+    filters:
+      - timeout:
+          timeout: 60s
+          value: !lambda return 0;
+
+# IR read head
+  - platform: sml
+    name: "Energy import total"
+    id: "energy_import_total"
+    sml_id: mysml
+    obis_code: "1-0:1.8.0"
+    unit_of_measurement: kWh
+    accuracy_decimals: 3
+    device_class: energy
+    state_class: total_increasing
+    icon: mdi:counter
+    filters:
+      - multiply: 0.0001            # depends on energy meter
+
+  - platform: sml
+    name: "Energy export total"
+    id: "energy_export_total"
+    sml_id: mysml
+    obis_code: "1-0:2.8.0"
+    unit_of_measurement: kWh
+    accuracy_decimals: 3
+    device_class: energy
+    state_class: total_increasing
+    icon: mdi:counter
+    filters:
+      - multiply: 0.0001            # depends on energy meter
+
+#  - platform: sml
+#    name: "Power IR Total"
+#    id: ir_power_total
+#    sml_id: mysml
+#    obis_code: "1-0:16.7.0"
+#    unit_of_measurement: W
+#    accuracy_decimals: 0
+#    device_class: power
+#    state_class: measurement
+
+# we can you use power total from the SDM, but, this register will be read separatly and will have slightly delay in comparison to sum of L1-L3 powers.
+# the solution is to sum the L1-L3 powers via template sensor and get total power manually. this also reduces traffic on RS485 bus.
+
+  - name: "Power Total"
+    id: "sdm_power_total"
+    platform: template           # template only
+#    platform: modbus_controller  # sdm only
+#    modbus_controller_id: sdm    # sdm only
+#    register_type: read          # sdm only
+#    address: 0x0034              # sdm only
+#    value_type: FP32             # sdm only
+    unit_of_measurement: W
+    state_class: "measurement"
+    device_class: "power"
+    accuracy_decimals: 0
+    icon: "mdi:home-lightning-bolt"
+    lambda: |-                                                                            # template only
+      return (id(sdm_power_l1).state + id(sdm_power_l2).state + id(sdm_power_l3).state);  // template only
+    on_value:
+        then:
+          - lambda: |-
+              float on_threshold = id(relay_power_on).state;
+              float off_threshold = on_threshold - id(relay_power_off_diff).state;
+              float power = x;
+              
+              if(on_threshold < 0) {
+                on_threshold = -1 * on_threshold;
+                off_threshold = on_threshold + id(relay_power_off_diff).state;
+                power = -1 * power;
+              }
+
+              if(id(automatic).state){
+                if(!id(relay).state){ //relay is alreday on
+                  if (power > on_threshold) {
+                    if(!id(delay_relay_on).is_running()){ //script not running -> start
+                        ESP_LOGI("relay", "Power %.0f > ON-threshold %.0f → start ON-timer", power, on_threshold);
+                        id(delay_relay_on).execute();
+                    }
+                  } else {
+                    if(id(delay_relay_on).is_running()){ //script is running -> stop
+                      ESP_LOGI("relay", "stop ON-timer");
+                      id(delay_relay_on).stop();
+                    }
+                  }
+                }
+                if(id(relay).state){ //relay is alreday off
+                  if (power < off_threshold) {
+                    if(!id(delay_relay_off).is_running()){ //script not running -> start
+                      ESP_LOGI("relay", "Power %.0f < OFF-threshold %.0f → start OFF-timer", power, off_threshold);
+                      id(delay_relay_off).execute();
+                    }
+                  } else {
+                    if(id(delay_relay_off).is_running()){ //script is running -> stop
+                      ESP_LOGI("relay", "stop OFF-timer");
+                      id(delay_relay_off).stop();
+                    }
+                  }
+                }
+              }
+
+  - platform: modbus_controller
+    modbus_controller_id: sdm
+    name: "Power L1"
+    id: sdm_power_l1
+    register_type: read
+    address: 0x000C
+    value_type: FP32
+    unit_of_measurement: W
+    device_class: "power"
+    state_class: "measurement"
+    accuracy_decimals: 0
+    icon: "mdi:home-lightning-bolt"
+    on_value: 
+      then:
+        lambda: |-
+          id(custom_power_l1).publish_state(x + (id(dynamic_power_offset).state + id(fixed_power_offset).state)/3.0);
+
+    
+  - platform: modbus_controller
+    modbus_controller_id: sdm
+    name: "Power L2"
+    id: sdm_power_l2
+    register_type: read
+    address: 0x000E
+    value_type: FP32
+    unit_of_measurement: W
+    device_class: "power"
+    state_class: "measurement"
+    accuracy_decimals: 0
+    icon: "mdi:home-lightning-bolt"
+    on_value: 
+      then:
+        lambda: |-
+          id(custom_power_l2).publish_state(x + (id(dynamic_power_offset).state + id(fixed_power_offset).state)/3.0);
+    
+  - platform: modbus_controller
+    modbus_controller_id: sdm
+    name: "Power L3"
+    id: sdm_power_l3
+    register_type: read
+    address: 0x0010
+    value_type: FP32
+    unit_of_measurement: W
+    device_class: "power"
+    state_class: "measurement"
+    accuracy_decimals: 0
+    icon: "mdi:home-lightning-bolt"
+    on_value: 
+    - then:
+        lambda: |-
+          id(custom_power_l3).publish_state(x + (id(dynamic_power_offset).state + id(fixed_power_offset).state)/3.0);
+    - then:                                 # template only
+        - component.update: sdm_power_total # template only
+
+# Voltage
+  - platform: modbus_controller
+    modbus_controller_id: sdm
+    name: "Voltage L1"
+    id: sdm_voltage_l1
+    register_type: read
+    address: 0x0000
+    value_type: FP32
+    unit_of_measurement: V
+    device_class: "voltage"
+    state_class: "measurement"
+    accuracy_decimals: 0
+    
+  - platform: modbus_controller
+    modbus_controller_id: sdm
+    name: "Voltage L2"
+    id: sdm_voltage_l2
+    register_type: read
+    address: 0x0002
+    value_type: FP32
+    device_class: "voltage"
+    state_class: "measurement"
+    unit_of_measurement: V
+    accuracy_decimals: 0
+    
+  - platform: modbus_controller
+    modbus_controller_id: sdm
+    name: "Voltage L3"
+    id: sdm_voltage_l3
+    register_type: read
+    address: 0x0004
+    value_type: FP32
+    device_class: "voltage"
+    state_class: "measurement"
+    unit_of_measurement: V
+    accuracy_decimals: 0
+    
+# Current
+  - platform: modbus_controller
+    modbus_controller_id: sdm
+    name: "Current L1"
+    id: sdm_current_l1
+    register_type: read
+    address: 0x0006
+    value_type: FP32
+    device_class: "current"
+    state_class: "measurement"
+    unit_of_measurement: A
+    accuracy_decimals: 1
+
+  - platform: modbus_controller
+    modbus_controller_id: sdm
+    name: "Current L2"
+    id: sdm_current_l2
+    register_type: read
+    address: 0x0008
+    value_type: FP32
+    device_class: "current"
+    state_class: "measurement"
+    unit_of_measurement: A
+    accuracy_decimals: 1
+    
+  - platform: modbus_controller
+    modbus_controller_id: sdm
+    name: "Current L3"
+    id: sdm_current_l3
+    register_type: read
+    address: 0x000A
+    value_type: FP32
+    device_class: "current"
+    state_class: "measurement"
+    unit_of_measurement: A
+    accuracy_decimals: 1
+
+switch:
+  - platform: template
+    id: automatic
+    name: "Automatic relay control"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  - platform: gpio
+    id: relay
+    pin: ${relay_pin}
+    name: "Relay"
+    icon: "mdi:electric-switch"
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+    - switch.turn_on: led
+    on_turn_off:
+    - switch.turn_off: led
+
+  - platform: gpio
+    id: led
+    pin: ${led_pin}
+    inverted: True
+
+
+number:
+  - platform: template
+    id: fixed_power_offset
+    name: "Fixed Power Offset"
+    optimistic: true
+    min_value: -100
+    max_value:  100
+    initial_value: 0
+    step: 10
+    restore_value: true
+    unit_of_measurement: "W"
+    icon: "mdi:flash"
+
+# this will be used to discharge the battery to the grid (positive values) or to charge it from grid (negative values)
+  - platform: template
+    id: dynamic_power_offset
+    name: "Dynamic Power Offset"
+    optimistic: true
+    min_value: ${dynamic_power_offset_negative}
+    max_value:  ${dynamic_power_offset_positive}
+    initial_value: 0
+    step: 100
+    restore_value: false
+    unit_of_measurement: "W"
+    icon: "mdi:flash"
+    set_action:
+      then:
+        - script.execute: keep_alive
+
+  - platform: template
+    name: "Relay Power ON Power"
+    id: relay_power_on
+    optimistic: true
+    min_value: -10000
+    max_value: 10000
+    step: 500
+    restore_value: true
+    unit_of_measurement: "W"
+
+  - platform: template
+    name: "Relay Power Off Differece"
+    id: relay_power_off_diff
+    optimistic: true
+    min_value: 100
+    max_value: 5000
+    step: 100
+    restore_value: true
+    unit_of_measurement: "W"
+
+
+
+script:
+# keep alive script. dynamic power offset will be set to 0 if no new/same value is set within 60 seconds
+  - id: keep_alive
+    mode: restart
+    then:
+      - delay: 60s
+      - logger.log: "No values since 60 seconds: set dynamic power offset to 0"
+      - lambda: |-
+          id(dynamic_power_offset).publish_state(0);
+  
+  - id: delay_relay_on
+    mode: restart
+    then:
+      - delay: ${relay_delay_timer}
+      - logger.log: "Power over threshold -> turn relay on"
+      - switch.turn_on: relay
+
+  - id: delay_relay_off
+    mode: restart
+    then:
+      - delay: ${relay_delay_timer}
+      - logger.log: "Power under threshold -> turn relay off"
+      - switch.turn_off: relay
